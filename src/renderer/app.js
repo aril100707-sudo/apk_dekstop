@@ -29,7 +29,7 @@ async function members() {
     $('seats').append(el('div', { className: 'member' },
       el('div', { className: 'row' }, avatar(name), el('span', { textContent: name }), f.on),
       el('details', {}, el('summary', { textContent: 'Peran dan login' }), f.role, f.instruction,
-        el('button', { className: 'wide', textContent: 'Login / lihat web', onclick: () => api.call('view', id) }))));
+        el('button', { className: 'wide', textContent: 'Login / buka di Chrome', onclick: () => api.call('view', id) }))));
   }
 }
 $('add').onclick = async () => {

@@ -1,10 +1,10 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, dialog, shell, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
 const fs = require('fs'), path = require('path'), { spawn } = require('child_process');
 const IDS = [], NAMES = {};
 const BUILTIN = { chatgpt: 'ChatGPT', gemini: 'Gemini', claude: 'Claude' };
-const IDLE_MS = 90000, MAX_MS = 360000, SIDE = 240;
-const views = {};
-let win, shown = null, S = null, ctl = {}, recover = null, running = false, executing = false;
+const IDLE_MS = 90000, MAX_MS = 360000, LOAD_MS = 2000;
+let chrome;
+let win, S = null, ctl = {}, recover = null, running = false, executing = false;
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
 const data = (...p) => path.join(app.getPath('userData'), ...p);
@@ -28,19 +28,8 @@ function post(who, text, role = '') {
 }
 function setState(state) { S.state = state; save(); emit('state', { state, max: S.max }); }
 
-function addView(id, c) {
-  IDS.push(id); NAMES[id] = c.name || BUILTIN[id] || id;
-  views[id] = new WebContentsView({ webPreferences: { partition: 'persist:' + id, sandbox: true, backgroundThrottling: false } });
-  win.contentView.addChildView(views[id]);
-  views[id].webContents.loadURL(c.url).catch(() => {});
-}
-function layout() {
-  const [w, h] = win.getContentSize();
-  for (const id of IDS) views[id].setBounds(id === shown
-    ? { x: SIDE, y: 0, width: w - SIDE, height: h }
-    : { x: -20000, y: 0, width: 1200, height: 900 });
-}
-const run = (id, fn, arg) => views[id].webContents.executeJavaScript(`(${fn})(${JSON.stringify(arg)})`, true);
+function addSeat(id, c) { IDS.push(id); NAMES[id] = c.name || BUILTIN[id] || id; }
+const run = (wc, fn, arg) => wc.executeJavaScript(`(${fn})(${JSON.stringify(arg)})`);
 
 // Fungsi berikut dijalankan di dalam halaman web AI
 function pageFocus(c) {
@@ -69,19 +58,19 @@ function pageRead(c) {
 
 const interrupted = () => ctl.stop || ctl.skip;
 async function ask(id, prompt) {
-  const c = config()[id], wc = views[id].webContents;
+  const c = config()[id], wc = await chrome.page(id, c.url);
   let ready = false;
   for (let i = 0; i < 30 && !ready && !interrupted(); i++) {
-    ready = await run(id, pageFocus, c);
+    ready = await run(wc, pageFocus, c).catch(() => false);
     if (!ready) await sleep(1000);
   }
   if (interrupted()) return null;
   if (!ready) throw new Error('Kotak input tidak ditemukan. Cek login, CAPTCHA, atau selectors.json.');
-  const before = await run(id, pageRead, c);
-  wc.focus();
+  const before = await run(wc, pageRead, c);
+  await wc.focus();
   await wc.insertText(prompt);
   let sent = false;
-  for (let i = 0; i < 10 && !sent && !interrupted(); i++) { await sleep(500); sent = await run(id, pageSend, c); }
+  for (let i = 0; i < 10 && !sent && !interrupted(); i++) { await sleep(500); sent = await run(wc, pageSend, c); }
   win.webContents.focus();
   if (interrupted()) return null;
   if (!sent) throw new Error('Tombol kirim tidak ditemukan.');
@@ -90,7 +79,7 @@ async function ask(id, prompt) {
   const start = Date.now();
   while (!interrupted()) {
     await sleep(1000);
-    const r = await run(id, pageRead, c);
+    const r = await run(wc, pageRead, c);
     const fresh = r.text && (r.count > before.count || r.text !== before.text);
     if (r.text !== last) { last = r.text; stable = 0; changed = Date.now(); } else stable++;
     if (fresh && !r.busy && stable >= 4) { status('Menyalin respons...'); return r; }
@@ -181,17 +170,19 @@ const api = {
       generating: ["button[aria-label*='Stop']"],
       reply: ["[data-message-author-role='assistant']", '.markdown', '.prose', "[class*='markdown']"] };
     fs.writeFileSync(data('selectors.json'), JSON.stringify(cfg, null, 2));
-    addView(id, cfg[id]); layout();
+    addSeat(id, cfg[id]);
     return '';
   },
   async start({ topic, max, seats }) {
     if (running || executing || !topic.trim() || !IDS.some(id => seats[id]?.on)) return false;
     running = true;
+    try { await chrome.connect(); } catch (e) { running = false; status(e.message); return false; }
     S = { id: String(Date.now()), topic: topic.trim(), max: Math.min(Math.max(+max || 2, 1), 10), seats, next: 0, messages: [], plan: null, state: 'IDLE' };
     emit('reset'); post('User', S.topic);
     status('Menyiapkan chat baru...');
     const cfg = config();
-    await Promise.allSettled(IDS.filter(id => seats[id]?.on).map(id => views[id].webContents.loadURL(cfg[id].url)));
+    await Promise.allSettled(IDS.filter(id => seats[id]?.on).map(async id => (await chrome.page(id, cfg[id].url)).loadURL(cfg[id].url)));
+    await sleep(LOAD_MS);
     discuss().catch(e => { running = false; status(e.message); });
     return true;
   },
@@ -209,7 +200,14 @@ const api = {
   },
   recover: (a) => recover?.(a),
   extend() { if (!running && !executing && S?.state === 'WAITING_APPROVAL') { S.max++; S.plan = null; discuss(); } },
-  view(id) { shown = IDS.includes(id) ? id : null; layout(); },
+  async view(id) {
+    if (!IDS.includes(id)) return;
+    try {
+      const url = config()[id].url;
+      if (!chrome.login(url)) await (await chrome.page(id, url)).focus();
+      else status('Login di Chrome, lalu tutup jendelanya sebelum mulai diskusi.');
+    } catch (e) { status(e.message); }
+  },
   exec: execute,
   copy: (t) => clipboard.writeText(t),
   selectors: () => { config(); shell.openPath(data('selectors.json')); },
@@ -230,16 +228,15 @@ const api = {
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else app.whenReady().then(() => {
-  app.userAgentFallback = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome.split('.')[0]}.0.0.0 Safari/537.36`;
+  chrome = require('./chrome')(data('chrome-profile'));
   win = new BrowserWindow({ width: 1280, height: 820, minWidth: 900, minHeight: 600, backgroundColor: '#171a21', autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true } });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   const cfg = config();
-  for (const [id, c] of Object.entries(cfg)) addView(id, c);
-  layout(); win.on('resize', layout);
-  ipcMain.handle('api', (e, name, arg) => {
+  for (const [id, c] of Object.entries(cfg)) addSeat(id, c);
+    ipcMain.handle('api', (e, name, arg) => {
     if (e.sender === win.webContents && Object.hasOwn(api, name)) return api[name](arg);
   });
   app.on('second-instance', () => win.focus());
 });
-app.on('window-all-closed', () => app.quit());
+app.on('window-all-closed', async () => { await chrome?.close(); app.quit(); });

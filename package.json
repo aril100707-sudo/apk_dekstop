@@ -1,7 +1,7 @@
 {
   "name": "ai-council-bridge",
   "productName": "AI Council Bridge",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Ruang diskusi gabungan ChatGPT, Gemini, dan Claude versi web",
   "author": "AI Council Bridge",
   "main": "src/main.js",
