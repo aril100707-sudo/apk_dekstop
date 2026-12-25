@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YTBG Dynamic Island</title>
+  <link rel="stylesheet" href="overlay.css" />
+</head>
+<body>
+  <div class="island-stage">
+    <div class="island" id="island" role="region" aria-label="YTBG Dynamic Island">
+      <!-- Collapsed / Compact Row -->
+      <div class="island-compact">
+        <div class="island-art" id="islandArt">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        </div>
+        <div class="island-text-wrap">
+          <div class="island-lyric" id="islandLyric">YTBG Player · Siap memutar</div>
+        </div>
+        <div class="island-eq paused" id="islandEq" aria-hidden="true">
+          <i></i><i></i><i></i><i></i>
+        </div>
+      </div>
+
+      <!-- Expanded Hover Controls -->
+      <div class="island-expanded" id="islandExpanded">
+        <div class="exp-meta-row">
+          <div class="exp-track-info" id="expTrackFocus" title="Klik untuk buka YTBG Player">
+            <div class="exp-title" id="expTitle">Belum ada lagu</div>
+            <div class="exp-artist" id="expArtist">Buka YTBG Player untuk memutar</div>
+          </div>
+          <div class="exp-time" id="expTime">0:00</div>
+        </div>
+
+        <div class="exp-sub-lyric" id="expNextLyric"></div>
+
+        <div class="exp-progress-track">
+          <div class="exp-progress-fill" id="expProgressFill"></div>
+        </div>
+
+        <div class="exp-controls">
+          <div class="exp-transport">
+            <button class="ctl-btn" id="ctlPrev" title="Sebelumnya">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M6 5h2v14H6zM19 5l-9 7 9 7z"/></svg>
+            </button>
+            <button class="ctl-btn ctl-play" id="ctlPlay" title="Play / Pause">
+              <svg id="ctlPlayIcon" viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M7 5v14l11-7z"/></svg>
+            </button>
+            <button class="ctl-btn" id="ctlNext" title="Berikutnya">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M16 5h2v14h-2zM5 5l9 7-9 7z"/></svg>
+            </button>
+          </div>
+
+          <div class="exp-volume">
+            <button class="ctl-btn ctl-vol" id="ctlMute" title="Mute / Unmute">
+              <svg id="ctlVolIcon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>
+            </button>
+            <input type="range" class="vol-slider" id="ctlVolume" min="0" max="1" step="0.02" value="0.72" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Subtle bottom hairline progress visible even when collapsed -->
+      <div class="compact-progress" id="compactProgress"></div>
+    </div>
+  </div>
+
+  <script src="overlay.js"></script>
+</body>
+</html>
