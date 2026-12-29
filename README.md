@@ -4,20 +4,25 @@ Aplikasi pemutar musik desktop **native Windows** ringan berbasis **Rust + Tauri
 
 ## Fitur Utama
 
-### 1. Antarmuka Dark Graphite Minimalis
+### 1. Antarmuka Dark Graphite Minimalis & Beranda Rekomendasi (Ala Spotify)
+- **Halaman Home** langsung menampilkan rekomendasi tanpa perlu mencari: *Quick-Pick Grid*, *Lanjut Dengarkan*, **Trending di Indonesia** (Apple Music Charts ID), **Top Hits Global** (Deezer Charts), **Indie & Alternatif Indonesia**, serta **Santai & Late Night Chill** dengan cover art HD.
 - Dominasi hitam pekat (`#09090b`) dan panel abu-abu grafit/arang bersudut membulat dengan aksen hijau (`#1ed760`).
-- **Quick-Access Pill Rail** di sisi paling kiri untuk berpindah cepat antara beranda, pencarian, favorit, playlist, radio, toggle Dynamic Island, panel lirik, dan pengaturan.
-- **Sidebar Kiri**: `Recently Added`, `Artists`, `Albums`, `Liked Songs`, `Playlists` (+ buat playlist cepat), `Made For You`, `Settings`, dan `Log Out` (reset sesi lokal).
-- **Kolom Pencarian Terpadu**: cari judul lagu/artis atau tempel tautan **YouTube**, **YouTube Music**, atau **Spotify** (dengan deteksi otomatis).
+- **Quick-Access Pill Rail** di sisi paling kiri untuk berpindah cepat antara Home, pencarian, favorit, playlist, radio, toggle Dynamic Island, panel lirik, dan pengaturan.
+- **Sidebar Kiri**: `Home`, `Recently Added`, `Artists`, `Albums`, `Liked Songs`, `Playlists` (+ buat playlist cepat), `Made For You`, `Settings`, dan `Log Out` (reset sesi lokal).
+- **Kolom Pencarian Terpadu & Instan**: ketik untuk hasil katalog instan (~200–350 ms via Deezer + iTunes open API) atau tempel tautan **YouTube**, **YouTube Music**, atau **Spotify** (dengan deteksi otomatis).
 - **Banner Hero Ringkas & Tabel Lagu**: indikator equalizer hijau aktif pada lagu yang sedang diputar, lengkap dengan tombol favorit dan tambah ke playlist.
 - **Bottom Player Bar Tipis**: thumbnail, judul & artis, tombol hati, Shuffle / Prev / Play-Pause / Next / Repeat, seekbar aksen hijau, serta kontrol volume & panel lirik/antrean.
 
-### 2. Pemutar Audio-Only & Katalog Lokal
-- Ekstraksi audio-only melalui **`yt-dlp`** (subprocess Rust tanpa jendela konsol di Windows `CREATE_NO_WINDOW`) dan **localhost HTTP Range proxy** internal di Rust agar seek cepat dan bebas error CORS/403 di WebView2.
-- Jika tautan **Spotify** (`open.spotify.com/track/...`, `playlist/...`, `album/...`, atau URI `spotify:`) ditempel, YTBG Player membaca metadata melalui oEmbed/HTML meta lalu otomatis mencari audio padanannya di YouTube.
-- Deteksi `yt-dlp` otomatis (sidecar di samping `.exe` → `%APPDATA%\YTBG Player\bin\` → `PATH`), lengkap dengan tombol **Unduh yt-dlp Otomatis** jika belum terpasang.
+### 2. Pemutar Audio-Only Cepat Multi-Engine & Katalog Lokal
+- **Katalog Open API Tanpa Key**: mengambil chart, pencarian, dan cover HD dari **Apple Music RSS Charts (ID)**, **Deezer Public API**, dan **iTunes Search API**. *(Catatan: audio full-track Spotify sendiri bersifat DRM tertutup sehingga tidak tersedia sebagai API open-source; YTBG Player menggunakan katalog open API + resolver audio full-track real-time.)*
+- **Multi-Engine Audio Resolver (Cepat & Tahan Gagal)**:
+  1. **Memory Stream Cache** (0 ms untuk replay/seek/prefetch).
+  2. **Pure-Rust YouTube Innertube Direct** (`VISIONOS` → `IOS` → `ANDROID_VR 1.65.10` + `cpn` anti-throttle) tanpa overhead startup Python/subprocess (~300–600 ms langsung menyala!).
+  3. **Fallback `yt-dlp` Multi-Client** (`--print`, `--ignore-config`, client fallback) untuk video terenkripsi/SABR & playlist YouTube.
+  4. **Auto-Fallback Multi-Kandidat & Auto-Retry**: jika kandidat video #1 ditolak/403/410, backend otomatis mencoba kandidat audio padanan berikutnya (dan frontend menyambung ulang di posisi waktu terakhir).
+- **Hover & Queue Prefetching**: otomatis memanaskan stream lagu saat kursor diarahkan ke kartu/baris, 3 lagu teratas Home, serta 2 lagu berikutnya di antrean agar klik **Play** dan **Next** terasa instan.
 - **Favorit, Riwayat, Playlist (buat/ubah nama/hapus/tambah/hapus lagu)**, dan pengaturan **volume** disimpan otomatis dalam file JSON atomik di `%APPDATA%\YTBG Player\library.json`.
-- **Autoplay & Mode Radio**: saat antrean hampir habis, otomatis mengambil lagu terkait dari YouTube Mix (`list=RD<id>`) atau pencarian segenre tanpa mengulang lagu yang sudah diputar.
+- **Autoplay & Mode Radio**: saat antrean hampir habis, otomatis mengambil lagu terkait dari katalog cepat, YouTube Mix (`list=RD<id>`), atau pencarian Innertube tanpa mengulang lagu yang sudah diputar.
 
 ### 3. Dynamic Island Overlay (Win32 API via Rust)
 - Jendela terpisah transparan, frameless, skip taskbar di posisi atas tengah layar.

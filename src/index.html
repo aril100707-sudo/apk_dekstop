@@ -21,7 +21,7 @@
       </div>
 
       <div class="rail-pill">
-        <button class="rail-btn active" data-view="recently_added" title="Recently Added">
+        <button class="rail-btn active" data-view="home" title="Home & Rekomendasi">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
         </button>
         <button class="rail-btn" data-action="focus-search" title="Cari / Tempel Link (Ctrl+K)">
@@ -63,7 +63,11 @@
 
       <div class="nav-group">
         <div class="nav-label">Library</div>
-        <button class="nav-item active" data-view="recently_added">
+        <button class="nav-item active" data-view="home">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="nav-item" data-view="recently_added">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
           <span>Recently Added</span>
         </button>
@@ -161,14 +165,14 @@
         </div>
       </div>
 
-      <!-- Missing yt-dlp helper banner -->
+      <!-- Optional yt-dlp fallback helper banner -->
       <div class="notice-banner warn-banner hidden" id="ytdlpBanner">
         <div class="notice-text">
-          <strong>yt-dlp belum terpasang</strong>
-          <span>Dibutuhkan untuk mencari & streaming audio-only dari YouTube / Spotify.</span>
+          <strong>Mesin cepat aktif · yt-dlp opsional belum terpasang</strong>
+          <span>Rekomendasi & pemutaran cepat Innertube sudah aktif. Pasang yt-dlp sebagai cadangan untuk lagu sulit / playlist YouTube.</span>
         </div>
         <div class="notice-actions">
-          <button class="btn-sm btn-green" id="btnDownloadYtdlp">Unduh yt-dlp Otomatis</button>
+          <button class="btn-sm btn-green" id="btnDownloadYtdlp">Unduh yt-dlp Cadangan</button>
           <button class="btn-sm btn-ghost" id="btnRecheckYtdlp">Cek Ulang</button>
         </div>
       </div>

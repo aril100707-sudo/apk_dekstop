@@ -130,9 +130,27 @@ pub struct SearchResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioStreamResponse {
     pub track_id: String,
+    pub resolved_id: String,
     pub stream_url: String,
     pub duration: f64,
     pub content_type: String,
+    pub engine: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeSection {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeFeed {
+    pub quick_picks: Vec<Track>,
+    pub sections: Vec<HomeSection>,
+    pub source_note: String,
+    pub fetched_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

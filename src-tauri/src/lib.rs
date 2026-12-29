@@ -1,3 +1,4 @@
+mod catalog;
 mod lyrics;
 mod models;
 mod overlay_win;
@@ -5,11 +6,13 @@ mod storage;
 mod updater;
 mod ytdlp;
 
+use catalog::CatalogState;
 use models::{
-    AppSettings, AudioStreamResponse, LibraryData, LyricsData, OverlayRect, Playlist,
+    AppSettings, AudioStreamResponse, HomeFeed, LibraryData, LyricsData, OverlayRect, Playlist,
     SearchResponse, Track, UpdateInfo, YtDlpStatus,
 };
 use overlay_win::OverlayController;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -19,6 +22,8 @@ use ytdlp::AudioProxyState;
 struct AppState {
     library: Arc<Mutex<LibraryData>>,
     proxy: AudioProxyState,
+    catalog: CatalogState,
+    prefetching: Arc<tokio::sync::Mutex<HashSet<String>>>,
     overlay: OverlayController,
 }
 
@@ -176,13 +181,28 @@ async fn download_ytdlp_binary() -> Result<YtDlpStatus, String> {
 }
 
 #[tauri::command]
+async fn get_home_feed(state: State<'_, AppState>, force_refresh: Option<bool>) -> Result<HomeFeed, String> {
+    let feed = catalog::fetch_home_feed(&state.catalog, force_refresh.unwrap_or(false)).await;
+    Ok(feed)
+}
+
+#[tauri::command]
+async fn fast_search(state: State<'_, AppState>, query: String) -> Result<Vec<Track>, String> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
+        return Ok(Vec::new());
+    }
+    Ok(catalog::fast_catalog_search(&state.catalog.client, trimmed).await)
+}
+
+#[tauri::command]
 async fn search_music(state: State<'_, AppState>, query: String) -> Result<SearchResponse, String> {
     let custom = state
         .library
         .lock()
         .map(|g| g.settings.custom_ytdlp_path.clone())
         .unwrap_or_default();
-    let res = ytdlp::search_or_resolve(query.clone(), &custom).await?;
+    let res = ytdlp::search_or_resolve(&state.catalog, query.clone(), &custom).await?;
     if let Ok(mut lib) = state.library.lock() {
         lib.last_query = query;
         let _ = storage::save_library(&lib);
@@ -194,7 +214,10 @@ async fn search_music(state: State<'_, AppState>, query: String) -> Result<Searc
 async fn get_audio_stream(
     state: State<'_, AppState>,
     track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
     source_url: String,
+    force_refresh: Option<bool>,
 ) -> Result<AudioStreamResponse, String> {
     let (quality, custom) = state
         .library
@@ -207,7 +230,80 @@ async fn get_audio_stream(
         })
         .unwrap_or_else(|_| ("best".to_string(), String::new()));
 
-    ytdlp::resolve_audio_stream(&state.proxy, &track_id, &source_url, &quality, &custom).await
+    ytdlp::resolve_audio_stream(
+        &state.proxy,
+        &state.catalog,
+        &track_id,
+        title.as_deref().unwrap_or(""),
+        artist.as_deref().unwrap_or(""),
+        &source_url,
+        &quality,
+        &custom,
+        force_refresh.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn prefetch_track(
+    state: State<'_, AppState>,
+    track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    source_url: String,
+) -> Result<(), String> {
+    // Skip if already freshly cached
+    {
+        let cache = state.proxy.cache.read().await;
+        if let Some(entry) = cache.get(&track_id) {
+            if entry.cached_at.elapsed() < std::time::Duration::from_secs(60 * 60) {
+                return Ok(());
+            }
+        }
+    }
+    // Skip duplicate in-flight prefetch
+    {
+        let mut inflight = state.prefetching.lock().await;
+        if inflight.len() >= 4 || !inflight.insert(track_id.clone()) {
+            return Ok(());
+        }
+    }
+
+    let (quality, custom) = state
+        .library
+        .lock()
+        .map(|g| {
+            (
+                g.settings.audio_quality.clone(),
+                g.settings.custom_ytdlp_path.clone(),
+            )
+        })
+        .unwrap_or_else(|_| ("best".to_string(), String::new()));
+
+    let proxy = state.proxy.clone();
+    let catalog = state.catalog.clone();
+    let inflight = state.prefetching.clone();
+    let t_title = title.unwrap_or_default();
+    let t_artist = artist.unwrap_or_default();
+
+    tauri::async_runtime::spawn(async move {
+        let _ = ytdlp::resolve_audio_stream(
+            &proxy,
+            &catalog,
+            &track_id,
+            &t_title,
+            &t_artist,
+            &source_url,
+            &quality,
+            &custom,
+            false,
+        )
+        .await;
+        let mut set = inflight.lock().await;
+        set.remove(&track_id);
+    });
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -223,7 +319,15 @@ async fn fetch_radio_tracks(
         .lock()
         .map(|g| g.settings.custom_ytdlp_path.clone())
         .unwrap_or_default();
-    ytdlp::get_radio_recommendations(seed_id, seed_artist, seed_title, exclude_ids, &custom).await
+    ytdlp::get_radio_recommendations(
+        &state.catalog,
+        seed_id,
+        seed_artist,
+        seed_title,
+        exclude_ids,
+        &custom,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -389,6 +493,8 @@ pub fn run() {
     let state = AppState {
         library: Arc::new(Mutex::new(initial_library)),
         proxy,
+        catalog: CatalogState::default(),
+        prefetching: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
         overlay: overlay.clone(),
     };
 
@@ -440,8 +546,11 @@ pub fn run() {
             reset_local_session,
             check_ytdlp,
             download_ytdlp_binary,
+            get_home_feed,
+            fast_search,
             search_music,
             get_audio_stream,
+            prefetch_track,
             fetch_radio_tracks,
             get_lyrics,
             check_update,

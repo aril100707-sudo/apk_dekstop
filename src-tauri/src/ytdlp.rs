@@ -1,3 +1,4 @@
+use crate::catalog::{self, CatalogState};
 use crate::models::{AudioStreamResponse, SearchResponse, Track, YtDlpStatus};
 use crate::storage;
 use futures_util::StreamExt;
@@ -17,11 +18,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub struct CachedStream {
+    pub resolved_id: String,
     pub url: String,
     pub content_type: String,
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub duration: f64,
+    pub engine: String,
     pub cached_at: Instant,
 }
 
@@ -36,7 +39,9 @@ impl AudioProxyState {
     pub fn new(port: u16) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(8))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
             .build()
             .unwrap_or_default();
         Self {
@@ -44,6 +49,11 @@ impl AudioProxyState {
             client,
             cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub async fn evict(&self, track_id: &str) {
+        let mut cache = self.cache.write().await;
+        cache.remove(track_id);
     }
 }
 
@@ -509,7 +519,11 @@ fn flatten_entries(values: Vec<Value>, source_hint: &str) -> Vec<Track> {
     tracks
 }
 
-pub async fn search_or_resolve(query: String, custom_path: &str) -> Result<SearchResponse, String> {
+pub async fn search_or_resolve(
+    catalog: &CatalogState,
+    query: String,
+    custom_path: &str,
+) -> Result<SearchResponse, String> {
     let trimmed = query.trim().to_string();
     if trimmed.is_empty() {
         return Ok(SearchResponse {
@@ -520,27 +534,34 @@ pub async fn search_or_resolve(query: String, custom_path: &str) -> Result<Searc
         });
     }
 
-    let bin = require_ytdlp(custom_path)?;
     let kind = classify_input(&trimmed);
 
     match kind {
         InputKind::SpotifyTrack => {
             let (title, artist, sp_thumb) = resolve_spotify_metadata(&trimmed).await?;
             let yt_query = format!("{artist} {title} official audio").trim().to_string();
-            let args = vec![
-                "--flat-playlist".to_string(),
-                "--dump-single-json".to_string(),
-                format!("ytsearch6:{yt_query}"),
-            ];
-            let vals = run_ytdlp_json(&bin, &args).await?;
-            let mut tracks = flatten_entries(vals, "spotify");
-            if let Some(first) = tracks.first_mut() {
-                if let Some(th) = sp_thumb {
-                    if first.thumbnail.is_empty() {
-                        first.thumbnail = th;
+            // Fast path: pure-Rust Innertube search (~250ms, no Python startup)
+            let mut tracks = catalog::innertube_search_videos(catalog, &yt_query, &title, 6).await;
+            if tracks.is_empty() {
+                if let Ok(bin) = require_ytdlp(custom_path) {
+                    let args = vec![
+                        "--flat-playlist".to_string(),
+                        "--dump-single-json".to_string(),
+                        format!("ytsearch6:{yt_query}"),
+                    ];
+                    if let Ok(vals) = run_ytdlp_json(&bin, &args).await {
+                        tracks = flatten_entries(vals, "spotify");
                     }
                 }
-                if !artist.is_empty() && first.artist.to_lowercase().contains("topic") {
+            }
+            for t in &mut tracks {
+                t.source = "spotify".to_string();
+            }
+            if let Some(first) = tracks.first_mut() {
+                if let Some(th) = sp_thumb {
+                    first.thumbnail = th;
+                }
+                if !artist.is_empty() {
                     first.artist = artist.clone();
                 }
             }
@@ -558,18 +579,18 @@ pub async fn search_or_resolve(query: String, custom_path: &str) -> Result<Searc
         }
         InputKind::SpotifyCollection => {
             let (title, artist, _) = resolve_spotify_metadata(&trimmed).await?;
-            let yt_query = if artist.is_empty() {
-                format!("{title} playlist music")
+            let q = if artist.is_empty() {
+                title.clone()
             } else {
-                format!("{artist} {title} full album mix")
+                format!("{artist} {title}")
             };
-            let args = vec![
-                "--flat-playlist".to_string(),
-                "--dump-single-json".to_string(),
-                format!("ytsearch12:{yt_query}"),
-            ];
-            let vals = run_ytdlp_json(&bin, &args).await?;
-            let tracks = flatten_entries(vals, "spotify");
+            let mut tracks = catalog::fast_catalog_search(&catalog.client, &q).await;
+            if tracks.is_empty() {
+                tracks = catalog::innertube_search_videos(catalog, &format!("{q} mix"), &title, 12).await;
+            }
+            for t in &mut tracks {
+                t.source = "spotify".to_string();
+            }
             Ok(SearchResponse {
                 query: trimmed,
                 kind: "spotify_collection".to_string(),
@@ -578,27 +599,43 @@ pub async fn search_or_resolve(query: String, custom_path: &str) -> Result<Searc
             })
         }
         InputKind::YouTubeVideo => {
-            let args = vec![
-                "--no-playlist".to_string(),
-                "--dump-json".to_string(),
-                trimmed.clone(),
-            ];
-            let vals = run_ytdlp_json(&bin, &args).await?;
-            let tracks = flatten_entries(vals, "youtube");
-            let label = tracks
-                .first()
-                .map(|t| format!("Tautan YouTube: {}", t.title))
-                .unwrap_or_else(|| "Tautan YouTube".to_string());
+            // Try fast single-video via Innertube search/metadata first if yt-dlp missing
+            if let Ok(bin) = require_ytdlp(custom_path) {
+                let args = vec![
+                    "--no-playlist".to_string(),
+                    "--ignore-config".to_string(),
+                    "--dump-json".to_string(),
+                    trimmed.clone(),
+                ];
+                if let Ok(vals) = run_ytdlp_json(&bin, &args).await {
+                    let tracks = flatten_entries(vals, "youtube");
+                    if !tracks.is_empty() {
+                        let label = format!("Tautan YouTube: {}", tracks[0].title);
+                        return Ok(SearchResponse {
+                            query: trimmed,
+                            kind: "youtube_video".to_string(),
+                            label,
+                            tracks,
+                        });
+                    }
+                }
+            }
+            let tracks = catalog::innertube_search_videos(catalog, &trimmed, "", 5).await;
+            if tracks.is_empty() {
+                return Err("Gagal membaca tautan YouTube. Pastikan tautan publik atau yt-dlp terpasang.".to_string());
+            }
             Ok(SearchResponse {
                 query: trimmed,
                 kind: "youtube_video".to_string(),
-                label,
+                label: format!("Tautan YouTube: {}", tracks[0].title),
                 tracks,
             })
         }
         InputKind::YouTubePlaylist => {
+            let bin = require_ytdlp(custom_path)?;
             let args = vec![
                 "--flat-playlist".to_string(),
+                "--ignore-config".to_string(),
                 "--playlist-end".to_string(),
                 "40".to_string(),
                 "--dump-single-json".to_string(),
@@ -614,13 +651,24 @@ pub async fn search_or_resolve(query: String, custom_path: &str) -> Result<Searc
             })
         }
         InputKind::SearchQuery => {
-            let args = vec![
-                "--flat-playlist".to_string(),
-                "--dump-single-json".to_string(),
-                format!("ytsearch15:{trimmed}"),
-            ];
-            let vals = run_ytdlp_json(&bin, &args).await?;
-            let tracks = flatten_entries(vals, "youtube");
+            // Fast path: Deezer + iTunes open APIs (~200-350ms, HD covers, zero subprocess)
+            let mut tracks = catalog::fast_catalog_search(&catalog.client, &trimmed).await;
+            if tracks.is_empty() {
+                // Fast fallback: pure-Rust YouTube Innertube search (~300ms)
+                tracks = catalog::innertube_search_videos(catalog, &trimmed, &trimmed, 15).await;
+            }
+            if tracks.is_empty() {
+                if let Ok(bin) = require_ytdlp(custom_path) {
+                    let args = vec![
+                        "--flat-playlist".to_string(),
+                        "--dump-single-json".to_string(),
+                        format!("ytsearch15:{trimmed}"),
+                    ];
+                    if let Ok(vals) = run_ytdlp_json(&bin, &args).await {
+                        tracks = flatten_entries(vals, "youtube");
+                    }
+                }
+            }
             Ok(SearchResponse {
                 query: trimmed.clone(),
                 kind: "search".to_string(),
@@ -632,167 +680,333 @@ pub async fn search_or_resolve(query: String, custom_path: &str) -> Result<Searc
 }
 
 pub async fn get_radio_recommendations(
+    catalog: &CatalogState,
     seed_id: Option<String>,
     seed_artist: String,
     seed_title: String,
     exclude_ids: Vec<String>,
     custom_path: &str,
 ) -> Result<Vec<Track>, String> {
-    let bin = require_ytdlp(custom_path)?;
     let excluded: HashSet<String> = exclude_ids.into_iter().collect();
     let mut collected: Vec<Track> = Vec::new();
     let mut seen: HashSet<String> = excluded.clone();
 
-    // 1. Best source: YouTube Music / Mix Radio playlist (list=RD<id>)
-    if let Some(id) = seed_id.as_deref() {
-        let id = id.trim();
-        if id.len() == 11 {
-            let mix_url = format!("https://www.youtube.com/watch?v={id}&list=RD{id}");
-            let args = vec![
-                "--flat-playlist".to_string(),
-                "--playlist-end".to_string(),
-                "20".to_string(),
-                "--dump-single-json".to_string(),
-                mix_url,
-            ];
-            if let Ok(vals) = run_ytdlp_json(&bin, &args).await {
-                for t in flatten_entries(vals, "radio") {
-                    if t.duration > 0.0 && !(40.0..=900.0).contains(&t.duration) {
-                        continue;
-                    }
-                    if seen.insert(t.id.clone()) {
-                        collected.push(t);
+    // 1. Fast catalog-based radio recommendations (Deezer/iTunes ~250ms, works for all seed types)
+    let seed_query = if !seed_artist.trim().is_empty() {
+        format!("{}", seed_artist.trim())
+    } else {
+        seed_title.trim().to_string()
+    };
+    if !seed_query.is_empty() {
+        let fast = catalog::fast_catalog_search(&catalog.client, &seed_query).await;
+        for mut t in fast {
+            if seen.insert(t.id.clone()) {
+                t.source = "radio".to_string();
+                collected.push(t);
+            }
+        }
+    }
+
+    // 2. If seed_id is a real 11-char YT ID & yt-dlp is present, also pull genuine YT Mix (RD<id>)
+    if collected.len() < 6 {
+        if let (Some(id), Ok(bin)) = (seed_id.as_deref(), require_ytdlp(custom_path)) {
+            let id = id.trim();
+            if id.len() == 11 {
+                let mix_url = format!("https://www.youtube.com/watch?v={id}&list=RD{id}");
+                let args = vec![
+                    "--flat-playlist".to_string(),
+                    "--ignore-config".to_string(),
+                    "--playlist-end".to_string(),
+                    "18".to_string(),
+                    "--dump-single-json".to_string(),
+                    mix_url,
+                ];
+                if let Ok(vals) = run_ytdlp_json(&bin, &args).await {
+                    for t in flatten_entries(vals, "radio") {
+                        if t.duration > 0.0 && !(40.0..=900.0).contains(&t.duration) {
+                            continue;
+                        }
+                        if seen.insert(t.id.clone()) {
+                            collected.push(t);
+                        }
                     }
                 }
             }
         }
     }
 
-    // 2. Fallback / supplement: related genre/vibe query
+    // 3. Final fallback: pure-Rust Innertube search
     if collected.len() < 4 {
-        let query = if !seed_artist.trim().is_empty() {
-            format!("{} radio mix lagu mirip", seed_artist.trim())
-        } else {
-            format!("{} lagu mirip", seed_title.trim())
-        };
-        let args = vec![
-            "--flat-playlist".to_string(),
-            "--dump-single-json".to_string(),
-            format!("ytsearch15:{query}"),
-        ];
-        if let Ok(vals) = run_ytdlp_json(&bin, &args).await {
-            for t in flatten_entries(vals, "radio") {
-                if t.duration > 0.0 && !(40.0..=900.0).contains(&t.duration) {
-                    continue;
-                }
-                if seen.insert(t.id.clone()) {
-                    collected.push(t);
-                }
+        let q = format!("{seed_query} lagu mirip mix");
+        for mut t in catalog::innertube_search_videos(catalog, &q, "", 12).await {
+            if t.duration > 0.0 && !(40.0..=900.0).contains(&t.duration) {
+                continue;
+            }
+            if seen.insert(t.id.clone()) {
+                t.source = "radio".to_string();
+                collected.push(t);
             }
         }
     }
 
-    collected.truncate(12);
+    collected.truncate(14);
     Ok(collected)
 }
 
-pub async fn resolve_audio_stream(
-    proxy: &AudioProxyState,
-    track_id: &str,
-    source_url: &str,
+async fn ytdlp_extract_single_fast(
+    bin: &Path,
+    video_id: &str,
     quality: &str,
-    custom_path: &str,
-) -> Result<AudioStreamResponse, String> {
-    // Check fresh cache (< 45 min)
-    {
-        let cache = proxy.cache.read().await;
-        if let Some(entry) = cache.get(track_id) {
-            if entry.cached_at.elapsed() < Duration::from_secs(45 * 60) {
-                return Ok(AudioStreamResponse {
-                    track_id: track_id.to_string(),
-                    stream_url: format!("http://127.0.0.1:{}/stream/{}", proxy.port, track_id),
-                    duration: entry.duration,
-                    content_type: entry.content_type.clone(),
-                });
-            }
-        }
-    }
-
-    let bin = require_ytdlp(custom_path)?;
+) -> Option<catalog::DirectAudioFormat> {
     let fmt = match quality {
         "saver" => "bestaudio[abr<=96][ext=m4a]/bestaudio[abr<=128]/worstaudio",
         "high" => "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
         _ => "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio",
     };
+    let target_url = format!("https://www.youtube.com/watch?v={video_id}");
 
-    let target_url = if source_url.trim().starts_with("http") {
-        source_url.trim().to_string()
-    } else {
-        format!("https://www.youtube.com/watch?v={track_id}")
-    };
-
-    let args = vec![
-        "--no-playlist".to_string(),
-        "-f".to_string(),
-        fmt.to_string(),
-        "--dump-json".to_string(),
-        target_url,
+    // Try default smart extractor first, then mobile/VR fallback clients if 403/unplayable
+    let client_profiles: [Option<&str>; 2] = [
+        None,
+        Some("youtube:player_client=android_vr,ios,tv,mweb"),
     ];
 
-    let vals = run_ytdlp_json(&bin, &args).await?;
-    let v = vals
-        .into_iter()
-        .next()
-        .ok_or_else(|| "Gagal mengekstrak stream audio.".to_string())?;
+    for profile in client_profiles {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--no-playlist",
+            "--no-warnings",
+            "--ignore-config",
+            "--no-check-certificates",
+            "--socket-timeout",
+            "8",
+            "--encoding",
+            "utf-8",
+            "-f",
+            fmt,
+            "--print",
+            "%(url)s\n%(ext)s\n%(duration)s",
+        ]);
+        if let Some(ext_arg) = profile {
+            cmd.args(["--extractor-args", ext_arg]);
+        }
+        cmd.arg(&target_url);
+        configure_cmd(&mut cmd);
 
-    let stream_url = v
-        .get("url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Stream audio tidak tersedia untuk lagu ini.".to_string())?
+        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(16), cmd.output()).await else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        let url = lines.next().unwrap_or("").trim().to_string();
+        if !url.starts_with("http") {
+            continue;
+        }
+        let ext = lines.next().unwrap_or("m4a").trim();
+        let duration = lines
+            .next()
+            .unwrap_or("0")
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(0.0);
+
+        let content_type = match ext {
+            "webm" => "audio/webm",
+            "opus" => "audio/ogg",
+            "mp3" => "audio/mpeg",
+            "ogg" => "audio/ogg",
+            _ => "audio/mp4",
+        }
         .to_string();
 
-    let ext = v.get("ext").and_then(Value::as_str).unwrap_or("m4a");
-    let content_type = match ext {
-        "webm" => "audio/webm",
-        "opus" => "audio/ogg",
-        "mp3" => "audio/mpeg",
-        "ogg" => "audio/ogg",
-        _ => "audio/mp4",
-    }
-    .to_string();
-
-    let duration = v.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
-    let headers = v.get("http_headers");
-    let user_agent = headers
-        .and_then(|h| h.get("User-Agent"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let referer = headers
-        .and_then(|h| h.get("Referer"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-
-    {
-        let mut cache = proxy.cache.write().await;
-        cache.insert(
-            track_id.to_string(),
-            CachedStream {
-                url: stream_url,
-                content_type: content_type.clone(),
-                user_agent,
-                referer,
-                duration,
-                cached_at: Instant::now(),
+        return Some(catalog::DirectAudioFormat {
+            url,
+            content_type,
+            duration,
+            user_agent: None,
+            engine: if profile.is_some() {
+                "yt-dlp:fallback".to_string()
+            } else {
+                "yt-dlp".to_string()
             },
-        );
+        });
     }
 
-    Ok(AudioStreamResponse {
-        track_id: track_id.to_string(),
-        stream_url: format!("http://127.0.0.1:{}/stream/{}", proxy.port, track_id),
-        duration,
-        content_type,
-    })
+    None
+}
+
+pub async fn resolve_audio_stream(
+    proxy: &AudioProxyState,
+    catalog: &CatalogState,
+    track_id: &str,
+    title: &str,
+    artist: &str,
+    source_url: &str,
+    quality: &str,
+    custom_path: &str,
+    force_refresh: bool,
+) -> Result<AudioStreamResponse, String> {
+    // 1. Check fresh in-memory cache (< 90 min) unless force_refresh requested
+    if !force_refresh {
+        let cache = proxy.cache.read().await;
+        if let Some(entry) = cache.get(track_id) {
+            if entry.cached_at.elapsed() < Duration::from_secs(90 * 60) {
+                return Ok(AudioStreamResponse {
+                    track_id: track_id.to_string(),
+                    resolved_id: entry.resolved_id.clone(),
+                    stream_url: format!("http://127.0.0.1:{}/stream/{}", proxy.port, track_id),
+                    duration: entry.duration,
+                    content_type: entry.content_type.clone(),
+                    engine: format!("cache:{}", entry.engine),
+                });
+            }
+        }
+    } else {
+        proxy.evict(track_id).await;
+    }
+
+    // 2. Build ordered list of playable YouTube video ID candidates
+    let mut candidates: Vec<String> = Vec::new();
+    let is_yt_id = track_id.len() == 11
+        && track_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+
+    if is_yt_id {
+        candidates.push(track_id.to_string());
+    }
+
+    // Extract 11-char ID if source_url is a YouTube link
+    if !is_yt_id && (source_url.contains("youtube.com/") || source_url.contains("youtu.be/")) {
+        if let Some(idx) = source_url.find("v=") {
+            let slice = &source_url[idx + 2..];
+            let id: String = slice.chars().take(11).collect();
+            if id.len() == 11 && !candidates.contains(&id) {
+                candidates.push(id);
+            }
+        }
+    }
+
+    // If catalog track (Deezer / Apple Music / iTunes / Spotify) OR force refresh for alternate match,
+    // search YouTube directly via pure-Rust Innertube (~250ms, ZERO subprocess!)
+    if candidates.is_empty() || (force_refresh && !title.trim().is_empty()) {
+        let search_q = format!("{} {} official audio", artist.trim(), title.trim())
+            .trim()
+            .to_string();
+        let matches = catalog::innertube_search_videos(catalog, &search_q, title, 5).await;
+        for m in matches {
+            if !candidates.contains(&m.id) {
+                candidates.push(m.id);
+            }
+        }
+        // Extra relaxed query if nothing found yet
+        if candidates.is_empty() {
+            let fallback_q = format!("{} {}", artist.trim(), title.trim())
+                .trim()
+                .to_string();
+            for m in catalog::innertube_search_videos(catalog, &fallback_q, title, 4).await {
+                if !candidates.contains(&m.id) {
+                    candidates.push(m.id);
+                }
+            }
+        }
+    }
+
+    // Fallback to yt-dlp search if Innertube search gave zero candidates
+    let ytdlp_bin = find_ytdlp(custom_path).0;
+    if candidates.is_empty() {
+        if let Some(ref bin) = ytdlp_bin {
+            let q = format!("{} {}", artist.trim(), title.trim()).trim().to_string();
+            if !q.is_empty() {
+                let args = vec![
+                    "--flat-playlist".to_string(),
+                    "--ignore-config".to_string(),
+                    "--dump-single-json".to_string(),
+                    format!("ytsearch4:{q}"),
+                ];
+                if let Ok(vals) = run_ytdlp_json(bin, &args).await {
+                    for t in flatten_entries(vals, "youtube") {
+                        if !candidates.contains(&t.id) {
+                            candidates.push(t.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err("Audio padanan tidak ditemukan untuk lagu ini.".to_string());
+    }
+
+    // 3. Try pure-Rust Innertube direct audio across top candidates FIRST (super fast ~300-600ms!)
+    for vid in candidates.iter().take(4) {
+        if let Some(direct) = catalog::innertube_resolve_audio(catalog, vid, quality).await {
+            let entry = CachedStream {
+                resolved_id: vid.clone(),
+                url: direct.url,
+                content_type: direct.content_type.clone(),
+                user_agent: direct.user_agent,
+                referer: None,
+                duration: direct.duration,
+                engine: direct.engine.clone(),
+                cached_at: Instant::now(),
+            };
+            {
+                let mut cache = proxy.cache.write().await;
+                cache.insert(track_id.to_string(), entry.clone());
+                if vid != track_id {
+                    cache.insert(vid.clone(), entry);
+                }
+            }
+            return Ok(AudioStreamResponse {
+                track_id: track_id.to_string(),
+                resolved_id: vid.clone(),
+                stream_url: format!("http://127.0.0.1:{}/stream/{}", proxy.port, track_id),
+                duration: direct.duration,
+                content_type: direct.content_type,
+                engine: direct.engine,
+            });
+        }
+    }
+
+    // 4. Fallback: fast yt-dlp multi-client extraction across top candidates (handles ciphered/SABR)
+    if let Some(ref bin) = ytdlp_bin {
+        for vid in candidates.iter().take(3) {
+            if let Some(direct) = ytdlp_extract_single_fast(bin, vid, quality).await {
+                let entry = CachedStream {
+                    resolved_id: vid.clone(),
+                    url: direct.url,
+                    content_type: direct.content_type.clone(),
+                    user_agent: direct.user_agent,
+                    referer: None,
+                    duration: direct.duration,
+                    engine: direct.engine.clone(),
+                    cached_at: Instant::now(),
+                };
+                {
+                    let mut cache = proxy.cache.write().await;
+                    cache.insert(track_id.to_string(), entry.clone());
+                    if vid != track_id {
+                        cache.insert(vid.clone(), entry);
+                    }
+                }
+                return Ok(AudioStreamResponse {
+                    track_id: track_id.to_string(),
+                    resolved_id: vid.clone(),
+                    stream_url: format!("http://127.0.0.1:{}/stream/{}", proxy.port, track_id),
+                    duration: direct.duration,
+                    content_type: direct.content_type,
+                    engine: direct.engine,
+                });
+            }
+        }
+    }
+
+    Err("Semua sumber audio sedang menolak atau lagu dibatasi wilayah. Coba lagu lain atau perbarui yt-dlp.".to_string())
 }
 
 pub async fn start_audio_proxy() -> AudioProxyState {
@@ -882,6 +1096,15 @@ async fn handle_proxy_client(
 
     let upstream = upstream_req.send().await?;
     let status = upstream.status();
+
+    // Evict expired/blocked URLs immediately so frontend auto-retry grabs a fresh stream/candidate
+    if status.as_u16() == 403 || status.as_u16() == 410 {
+        state.evict(track_id).await;
+        let gone = "HTTP/1.1 410 Gone\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        socket.write_all(gone.as_bytes()).await?;
+        return Ok(());
+    }
+
     let status_line = if status.as_u16() == 206 {
         "HTTP/1.1 206 Partial Content"
     } else if status.is_success() {
